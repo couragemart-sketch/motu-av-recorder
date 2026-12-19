@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -98,14 +99,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         openFolderButton.setOnClickListener {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    type = "resource/folder"
-                }
-                startActivity(Intent.createChooser(intent, "Open Files -> Documents/MOTU_AV_Recorder"))
-            } catch (_: Exception) {
-                statusText.text = "Open Files app -> Documents/MOTU_AV_Recorder/$currentSongName/$currentTakeName"
-            }
+            openDocumentsFolder()
         }
 
         recordButton.setOnClickListener {
@@ -118,6 +112,30 @@ class MainActivity : AppCompatActivity() {
         } else {
             permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
         }
+    }
+
+    private fun openDocumentsFolder() {
+        val candidates = listOf(
+            Intent(Intent.ACTION_VIEW).apply {
+                data = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments%2FMOTU_AV_Recorder")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            Intent("android.provider.action.BROWSE").apply {
+                data = Uri.parse("content://com.android.externalstorage.documents/root/primary")
+            },
+            Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+            }
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        statusText.text = "Open Files -> Documents/MOTU_AV_Recorder/$currentSongName/$currentTakeName"
     }
 
     private fun hasPermissions(): Boolean {
@@ -134,7 +152,7 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("Song Name")
-            .setMessage("Each take will be saved to Documents/MOTU_AV_Recorder/<Song>/Take_XX/")
+            .setMessage("Each take saves video + vocal/bass WAV + mix MP3 in Documents/MOTU_AV_Recorder/<Song>/Take_XX/")
             .setView(input)
             .setCancelable(false)
             .setPositiveButton("Set Song") { _, _ ->
@@ -238,17 +256,36 @@ class MainActivity : AppCompatActivity() {
         val relTakePath = "$currentSongName/$currentTakeName"
         if (tempDir != null) {
             Thread {
-                val filesToPublish = listOf(
-                    Triple(File(tempDir, "video.mp4"), "video/mp4", true),
-                    Triple(File(tempDir, "vocal.wav"), "audio/wav", false),
-                    Triple(File(tempDir, "bass.wav"), "audio/wav", false),
-                    Triple(File(tempDir, "reference_mix.wav"), "audio/wav", false)
-                )
-                for ((f, mime, _) in filesToPublish) {
-                    if (f.exists() && f.length() > 0) {
-                        publishToDocuments(f, relTakePath, mime)
-                    }
+                val rawVideo = File(tempDir, "video.mp4")
+                val vocalWav = File(tempDir, "vocal.wav")
+                val bassWav = File(tempDir, "bass.wav")
+                val mixWav = File(tempDir, "reference_mix.wav")
+                val mixMp3 = File(tempDir, "reference_mix.mp3")
+                val mixM4a = File(tempDir, "reference_mix.m4a")
+                val muxedVideo = File(tempDir, "video_with_mix.mp4")
+
+                val encodedAudio = MediaExporter.encodeWavToCompressedAudio(mixWav, mixMp3, mixM4a)
+                val finalVideo = if (MediaExporter.muxVideoWithAudio(rawVideo, encodedAudio, muxedVideo)) {
+                    muxedVideo
+                } else {
+                    rawVideo
                 }
+
+                val outputs = listOfNotNull(
+                    finalVideo.takeIf { it.exists() && it.length() > 0 }?.let { Triple(it, "video/mp4", "video.mp4") },
+                    vocalWav.takeIf { it.exists() && it.length() > 0 }?.let { Triple(it, "audio/wav", "vocal.wav") },
+                    bassWav.takeIf { it.exists() && it.length() > 0 }?.let { Triple(it, "audio/wav", "bass.wav") },
+                    mixWav.takeIf { it.exists() && it.length() > 0 }?.let { Triple(it, "audio/wav", "reference_mix.wav") },
+                    encodedAudio.takeIf { it.exists() && it.length() > 0 && it != mixWav }?.let {
+                        val mime = if (it.extension == "mp3") "audio/mpeg" else "audio/mp4"
+                        Triple(it, mime, it.name)
+                    }
+                )
+
+                for ((f, mime, displayName) in outputs) {
+                    publishToDocuments(f, relTakePath, mime, displayName)
+                }
+
                 bumpTakeCounter(currentSongName)
                 runOnUiThread {
                     statusText.text = "Saved to Documents/MOTU_AV_Recorder/$relTakePath"
@@ -258,11 +295,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun publishToDocuments(sourceFile: File, relativeTakePath: String, mimeType: String) {
+    private fun publishToDocuments(
+        sourceFile: File,
+        relativeTakePath: String,
+        mimeType: String,
+        displayName: String = sourceFile.name
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
 
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, sourceFile.name)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(
                 MediaStore.MediaColumns.RELATIVE_PATH,
