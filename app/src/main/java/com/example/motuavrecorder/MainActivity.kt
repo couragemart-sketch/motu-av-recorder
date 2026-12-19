@@ -1,11 +1,20 @@
 package com.example.motuavrecorder
 
 import android.Manifest
+import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.text.InputType
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
@@ -19,26 +28,43 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
+    private lateinit var songTakeText: TextView
     private lateinit var statusText: TextView
+    private lateinit var vocalMeter: ProgressBar
+    private lateinit var bassMeter: ProgressBar
     private lateinit var recordButton: Button
+    private lateinit var switchCameraButton: Button
+    private lateinit var changeSongButton: Button
+    private lateinit var openFolderButton: Button
 
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
-    private val stemRecorder = DualStemRecorder()
+    private var useFrontCamera = true
     private var isRecording = false
+    private var currentSongName = "Untitled"
+    private var currentTakeName = "Take_01"
+    private var currentTempDir: File? = null
+
+    private val stemRecorder by lazy {
+        DualStemRecorder { vocalLvl, bassLvl ->
+            runOnUiThread {
+                vocalMeter.progress = vocalLvl
+                bassMeter.progress = bassLvl
+            }
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
         if (perms.values.all { it }) {
             startCamera()
+            promptForSongName()
         } else {
             statusText.text = "Camera & Audio permissions required"
         }
@@ -49,23 +75,96 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         previewView = findViewById(R.id.previewView)
+        songTakeText = findViewById(R.id.songTakeText)
         statusText = findViewById(R.id.statusText)
+        vocalMeter = findViewById(R.id.vocalMeter)
+        bassMeter = findViewById(R.id.bassMeter)
         recordButton = findViewById(R.id.recordButton)
+        switchCameraButton = findViewById(R.id.switchCameraButton)
+        changeSongButton = findViewById(R.id.changeSongButton)
+        openFolderButton = findViewById(R.id.openFolderButton)
 
-        if (hasPermissions()) {
+        switchCameraButton.setOnClickListener {
+            useFrontCamera = !useFrontCamera
             startCamera()
-        } else {
-            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+            statusText.text = if (useFrontCamera) "Switched to Selfie Camera" else "Switched to Back Camera"
+        }
+
+        changeSongButton.setOnClickListener {
+            if (!isRecording) promptForSongName()
+        }
+
+        openFolderButton.setOnClickListener {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    type = "resource/folder"
+                }
+                startActivity(Intent.createChooser(intent, "Open Files -> Documents/MOTU_AV_Recorder"))
+            } catch (_: Exception) {
+                statusText.text = "Open Files app -> Documents/MOTU_AV_Recorder/$currentSongName/$currentTakeName"
+            }
         }
 
         recordButton.setOnClickListener {
             if (isRecording) stopSession() else startSession()
+        }
+
+        if (hasPermissions()) {
+            startCamera()
+            promptForSongName()
+        } else {
+            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
         }
     }
 
     private fun hasPermissions(): Boolean {
         return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun promptForSongName() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            hint = "Enter song name (e.g. Midnight Groove)"
+            setText(if (currentSongName == "Untitled") "" else currentSongName)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Song Name")
+            .setMessage("Each take will be saved to Documents/MOTU_AV_Recorder/<Song>/Take_XX/")
+            .setView(input)
+            .setCancelable(false)
+            .setPositiveButton("Set Song") { _, _ ->
+                val raw = input.text.toString().trim()
+                currentSongName = sanitizeFolderName(raw.ifEmpty { "Untitled" })
+                updateTakeLabel()
+            }
+            .show()
+    }
+
+    private fun sanitizeFolderName(name: String): String {
+        return name.replace(Regex("[\\/:*?"<>|]"), "_").replace(Regex("\s+"), "_")
+    }
+
+    private fun getSongTempDir(songName: String): File {
+        return File(cacheDir, "sessions/$songName").apply { mkdirs() }
+    }
+
+    private fun nextTakeName(songName: String): String {
+        val prefs = getSharedPreferences("motu_takes", MODE_PRIVATE)
+        val last = prefs.getInt("last_$songName", 0)
+        return String.format(Locale.US, "Take_%02d", last + 1)
+    }
+
+    private fun bumpTakeCounter(songName: String) {
+        val prefs = getSharedPreferences("motu_takes", MODE_PRIVATE)
+        val last = prefs.getInt("last_$songName", 0)
+        prefs.edit().putInt("last_$songName", last + 1).apply()
+    }
+
+    private fun updateTakeLabel() {
+        currentTakeName = nextTakeName(currentSongName)
+        songTakeText.text = "Song: $currentSongName | $currentTakeName"
     }
 
     private fun startCamera() {
@@ -80,19 +179,28 @@ class MainActivity : AppCompatActivity() {
                 .build()
             videoCapture = VideoCapture.withOutput(recorder)
 
+            val selector = if (useFrontCamera) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
+
             cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, videoCapture)
+            cameraProvider.bindToLifecycle(this, selector, preview, videoCapture)
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun startSession() {
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val outDir = File(getExternalFilesDir(null), "sessions/$timestamp").apply { mkdirs() }
-        val videoFile = File(outDir, "video.mp4")
-        val vocalFile = File(outDir, "vocal.wav")
-        val bassFile = File(outDir, "bass.wav")
+        currentTakeName = nextTakeName(currentSongName)
+        val tempDir = File(getSongTempDir(currentSongName), currentTakeName).apply { mkdirs() }
+        currentTempDir = tempDir
 
-        stemRecorder.start(vocalFile, bassFile)
+        val videoFile = File(tempDir, "video.mp4")
+        val vocalFile = File(tempDir, "vocal.wav")
+        val bassFile = File(tempDir, "bass.wav")
+        val mixRefFile = File(tempDir, "reference_mix.wav")
+
+        stemRecorder.start(vocalFile, bassFile, mixRefFile)
 
         val vc = videoCapture ?: return
         val outputOptions = FileOutputOptions.Builder(videoFile).build()
@@ -101,8 +209,11 @@ class MainActivity : AppCompatActivity() {
             .start(ContextCompat.getMainExecutor(this)) { }
 
         isRecording = true
+        switchCameraButton.isEnabled = false
+        changeSongButton.isEnabled = false
         recordButton.text = "Stop Recording"
-        statusText.text = "Recording -> sessions/$timestamp"
+        songTakeText.text = "Song: $currentSongName | $currentTakeName"
+        statusText.text = "Recording -> $currentSongName/$currentTakeName"
     }
 
     private fun stopSession() {
@@ -110,7 +221,56 @@ class MainActivity : AppCompatActivity() {
         activeRecording = null
         stemRecorder.stop()
         isRecording = false
+        switchCameraButton.isEnabled = true
+        changeSongButton.isEnabled = true
         recordButton.text = "Start Recording"
-        statusText.text = "Saved! Check Android/data/com.example.motuavrecorder/files/sessions"
+
+        val tempDir = currentTempDir
+        val relTakePath = "$currentSongName/$currentTakeName"
+        if (tempDir != null) {
+            Thread {
+                val filesToPublish = listOf(
+                    Triple(File(tempDir, "video.mp4"), "video/mp4", true),
+                    Triple(File(tempDir, "vocal.wav"), "audio/wav", false),
+                    Triple(File(tempDir, "bass.wav"), "audio/wav", false),
+                    Triple(File(tempDir, "reference_mix.wav"), "audio/wav", false)
+                )
+                for ((f, mime, _) in filesToPublish) {
+                    if (f.exists() && f.length() > 0) {
+                        publishToDocuments(f, relTakePath, mime)
+                    }
+                }
+                bumpTakeCounter(currentSongName)
+                runOnUiThread {
+                    statusText.text = "Saved to Documents/MOTU_AV_Recorder/$relTakePath"
+                    updateTakeLabel()
+                }
+            }.start()
+        }
+    }
+
+    private fun publishToDocuments(sourceFile: File, relativeTakePath: String, mimeType: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, sourceFile.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                "${Environment.DIRECTORY_DOCUMENTS}/MOTU_AV_Recorder/$relativeTakePath/"
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+
+        val resolver = contentResolver
+        val uri = resolver.insert(MediaStore.Files.getContentUri("external"), values) ?: return
+
+        resolver.openOutputStream(uri)?.use { out ->
+            sourceFile.inputStream().use { input -> input.copyTo(out) }
+        }
+
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
     }
 }

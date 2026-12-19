@@ -16,7 +16,7 @@ class WavWriter(
 
     init {
         raf.setLength(0)
-        raf.write(ByteArray(44)) // Placeholder WAV header
+        raf.write(ByteArray(44))
     }
 
     fun writePcm16(samples: ShortArray, count: Int = samples.size) {
@@ -39,7 +39,7 @@ class WavWriter(
         raf.writeBytes("WAVE")
         raf.writeBytes("fmt ")
         raf.writeIntLE(16)
-        raf.writeShortLE(1) // PCM
+        raf.writeShortLE(1)
         raf.writeShortLE(channels)
         raf.writeIntLE(sampleRate)
         raf.writeIntLE(byteRate)
