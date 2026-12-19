@@ -143,7 +143,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sanitizeFolderName(name: String): String {
-        return name.replace(Regex("[\\/:*?"<>|]"), "_").replace(Regex("\s+"), "_")
+        val forbidden = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
+        val cleaned = buildString {
+            for (ch in name) {
+                append(if (ch in forbidden || ch.isWhitespace()) '_' else ch)
+            }
+        }
+        return cleaned.trim('_').ifEmpty { "Untitled" }
     }
 
     private fun getSongTempDir(songName: String): File {
