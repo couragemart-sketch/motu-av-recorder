@@ -51,10 +51,13 @@ class MainActivity : AppCompatActivity() {
     private var currentTempDir: File? = null
 
     private val stemRecorder by lazy {
-        DualStemRecorder { vocalLvl, bassLvl ->
+        DualStemRecorder(this) { vocalLvl, bassLvl, modeLabel ->
             runOnUiThread {
                 vocalMeter.progress = vocalLvl
                 bassMeter.progress = bassLvl
+                if (isRecording) {
+                    statusText.text = "$modeLabel • $currentSongName/$currentTakeName"
+                }
             }
         }
     }
